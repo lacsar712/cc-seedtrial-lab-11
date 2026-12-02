@@ -6,9 +6,33 @@ from pydantic import BaseModel, Field
 
 from auth import AuthHeader, require_dispatcher, require_user
 from db import connect, now_iso, write_audit
-from models import phenotype_plausible
+from models import TRAIT_CODES, phenotype_plausible
 
 router = APIRouter(tags=["phenotype"])
+
+# 核心性状覆盖闸（性状记载服务一侧）：全量 TRAIT_CODES 才算齐套，
+# DUS 审查服务封存时复用同一口径，禁止各写一套。
+
+
+def variety_coverage(conn, season_id: int, variety_id: int) -> dict:
+    """按试验季+品种汇总核心性状覆盖，供封存闸与页面同读。"""
+    rows = conn.execute(
+        """SELECT DISTINCT pr.trait_code FROM phenotype_records pr
+           JOIN field_plots fp ON fp.id=pr.plot_id
+           JOIN trial_entries te ON te.id=fp.entry_id
+           WHERE fp.season_id=? AND te.variety_id=?""",
+        (season_id, variety_id),
+    ).fetchall()
+    covered = sorted(r["trait_code"] for r in rows)
+    missing = [c for c in TRAIT_CODES if c not in covered]
+    return {
+        "covered": covered,
+        "missing": missing,
+        "complete": not missing,
+        "trait_kinds": len(covered),
+        "required_count": len(TRAIT_CODES),
+        "required_traits": list(TRAIT_CODES),
+    }
 
 
 class PhenotypeIn(BaseModel):
@@ -105,6 +129,21 @@ def batch_phenotype(body: PhenotypeBatchIn, authorization: AuthHeader):
         write_audit(conn, user, "批量性状记载", f"plot:{body.plot_id}", {"n": len(ids)})
         conn.commit()
     return {"ids": ids}
+
+
+@router.get("/api/phenotypes/coverage/{season_id}/{variety_id}")
+def phenotype_coverage(season_id: int, variety_id: int, authorization: AuthHeader):
+    """核心性状覆盖读点：性状记载服务出具的齐套口径，DUS 审查页同读。"""
+    require_user(authorization)
+    with connect() as conn:
+        season = conn.execute("SELECT id FROM trial_seasons WHERE id=?", (season_id,)).fetchone()
+        if not season:
+            raise HTTPException(404, "试验季不存在")
+        variety = conn.execute("SELECT id FROM varieties WHERE id=?", (variety_id,)).fetchone()
+        if not variety:
+            raise HTTPException(404, "品种不存在")
+        cov = variety_coverage(conn, season_id, variety_id)
+    return {"season_id": season_id, "variety_id": variety_id, **cov}
 
 
 @router.get("/api/phenotypes/aggregate/{season_id}/{variety_id}")

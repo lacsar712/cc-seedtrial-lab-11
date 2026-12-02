@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from fastapi import HTTPException
 
-from models import DUS_PILLARS, phenotype_plausible, score_ok
+from models import phenotype_plausible, score_ok
 
 
 def require_open_season(season_row) -> None:
@@ -66,9 +66,8 @@ def check_enough_replicates(replicate_count: int, minimum: int = 2) -> None:
 
 
 def check_phenotype_coverage(trait_codes: set[str], required: set[str] | None = None) -> list[str]:
-    need = required or set(DUS_PILLARS)  # placeholder misuse guard
-    # 实际性状覆盖用 trait 编码
+    """核心性状覆盖缺口：默认按 TRAIT_CODES 全量口径，不得拿 DUS 三柱顶替。"""
     from models import TRAIT_CODES
 
-    need = set(TRAIT_CODES)
-    return sorted(need - trait_codes)
+    need = set(required) if required else set(TRAIT_CODES)
+    return sorted(need - set(trait_codes))

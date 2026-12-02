@@ -30,13 +30,21 @@ def assert_plot_layout(replicate_no: int, area_m2: float, plot_role: str) -> Non
         raise HTTPException(400, "小区角色非法")
 
 
-def assert_ready_for_dus_seal(pheno_count: int, trait_kinds: int, replicate_groups: int) -> None:
+def assert_ready_for_dus_seal(
+    pheno_count: int,
+    trait_kinds: int,
+    replicate_groups: int,
+    missing_traits: list[str] | None = None,
+) -> None:
     if pheno_count < MIN_PHENO_ROWS_FOR_SEAL:
         raise HTTPException(409, "性状记载行数不足，禁止封存 DUS")
     if trait_kinds < MIN_TRAIT_KINDS_FOR_SEAL:
         raise HTTPException(409, "性状种类不足，禁止封存 DUS")
     if replicate_groups < MIN_REPLICATES:
         raise HTTPException(409, "有效重复不足，禁止封存 DUS")
+    missing = list(missing_traits or [])
+    if missing:
+        raise HTTPException(409, "性状覆盖不足，禁止封存 DUS：缺 " + "、".join(missing))
 
 
 def missing_core_traits(present: set[str]) -> list[str]:

@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from auth import AuthHeader, require_dispatcher, require_user
 from db import connect, now_iso, sealed_dus_for_variety, write_audit
 from i18n_labels import decorate_cert_item
+from locks_svc import cover_seal_lock_key, release_conn, try_acquire_conn
 
 router = APIRouter(tags=["certificate"])
 
@@ -34,6 +35,21 @@ def _next_cert_no(conn, season_id: int) -> str:
         (season_id,),
     ).fetchone()["c"]
     return f"CERT-{season_id}-{n + 1:04d}"
+
+
+def _formal_slot_count(conn, season_id: int, variety_id: int) -> int:
+    return conn.execute(
+        """SELECT COUNT(*) c FROM certificates
+           WHERE season_id=? AND variety_id=? AND cert_kind='formal'""",
+        (season_id, variety_id),
+    ).fetchone()["c"]
+
+
+def _contention_trace(conn, user: str, lock_key: str, path: str, extra: dict | None = None) -> None:
+    payload = {"path": path}
+    if extra:
+        payload.update(extra)
+    write_audit(conn, user, "覆盖锁争用", lock_key, payload)
 
 
 @router.get("/api/certificates")
@@ -76,11 +92,35 @@ def draft_cert(body: DraftCertIn, authorization: AuthHeader):
 
 @router.post("/api/certificates/promote")
 def promote_draft(body: PromoteIn, authorization: AuthHeader):
+    """草案升正：与 DUS 封存、正式发证共用「覆盖封存互斥」事务闸。
+
+    并发两路只允许一路写入正式位；败方仅落「覆盖锁争用」痕并 409，
+    草案保持 draft，正式证书零增。
+    """
     user = require_dispatcher(authorization)
-    with connect() as conn:
+    lock_key = cover_seal_lock_key(body.season_id, body.variety_id)
+    conn = connect()
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("BEGIN IMMEDIATE")
         sealed = sealed_dus_for_variety(conn, body.season_id, body.variety_id)
         if not sealed:
             raise HTTPException(409, "无已封存 DUS，不可升正审定证")
+        if not try_acquire_conn(conn, lock_key, user):
+            _contention_trace(conn, user, lock_key, "promote", {"reason": "lock_held"})
+            conn.commit()
+            raise HTTPException(409, "覆盖封存互斥被他人持有，正式封存位禁写")
+        if _formal_slot_count(conn, body.season_id, body.variety_id) > 0:
+            release_conn(conn, lock_key, user)
+            _contention_trace(
+                conn,
+                user,
+                lock_key,
+                "promote",
+                {"reason": "formal_slot_taken", "dus_id": sealed["id"]},
+            )
+            conn.commit()
+            raise HTTPException(409, "该品种正式审定位已被另一路写入，覆盖封存互斥败方禁写")
         drafts = conn.execute(
             """SELECT * FROM certificates WHERE season_id=? AND variety_id=? AND cert_kind='draft'""",
             (body.season_id, body.variety_id),
@@ -96,24 +136,49 @@ def promote_draft(body: PromoteIn, authorization: AuthHeader):
                 (sealed["id"], f"{cert_no}-P{d['id']}", user, d["id"]),
             )
             promoted += 1
-        write_audit(conn, user, "草案升正", f"season:{body.season_id}", {"count": promoted})
+        write_audit(conn, user, "草案升正", f"season:{body.season_id}", {"count": promoted, "lock_key": lock_key})
+        release_conn(conn, lock_key, user)
         conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     return {"promoted": promoted}
 
 
 @router.post("/api/certificates/post_formal")
 def post_formal(body: FormalCertIn, authorization: AuthHeader):
-    """正式发证：未封存 DUS 则整笔拒写，正式证零增。"""
+    """正式发证：未封存 DUS 则整笔拒写，正式证零增。
+
+    甲路径同闸：覆盖封存互斥 + 正式位唯一守卫在同一事务内判定，
+    并发两路只有一路落正式戳，败方只记覆盖锁争用痕。
+    """
     user = require_dispatcher(authorization)
-    with connect() as conn:
+    lock_key = cover_seal_lock_key(body.season_id, body.variety_id)
+    conn = connect()
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("BEGIN IMMEDIATE")
         sealed = sealed_dus_for_variety(conn, body.season_id, body.variety_id)
         if not sealed:
             raise HTTPException(409, "未封存 DUS，禁止正式审定证回写")
-        before = conn.execute(
-            """SELECT COUNT(*) c FROM certificates
-               WHERE season_id=? AND variety_id=? AND cert_kind='formal'""",
-            (body.season_id, body.variety_id),
-        ).fetchone()["c"]
+        if not try_acquire_conn(conn, lock_key, user):
+            _contention_trace(conn, user, lock_key, "post_formal", {"reason": "lock_held"})
+            conn.commit()
+            raise HTTPException(409, "覆盖封存互斥被他人持有，正式封存位禁写")
+        before = _formal_slot_count(conn, body.season_id, body.variety_id)
+        if before > 0:
+            release_conn(conn, lock_key, user)
+            _contention_trace(
+                conn,
+                user,
+                lock_key,
+                "post_formal",
+                {"reason": "formal_slot_taken", "formal_before": before, "dus_id": sealed["id"]},
+            )
+            conn.commit()
+            raise HTTPException(409, "该品种已有正式审定证，覆盖封存互斥争用败方禁写")
         cert_no = _next_cert_no(conn, body.season_id)
         cur = conn.execute(
             """INSERT INTO certificates(season_id,variety_id,dus_id,cert_no,cert_kind,conclusion,created_at,created_by)
@@ -129,19 +194,21 @@ def post_formal(body: FormalCertIn, authorization: AuthHeader):
                 user,
             ),
         )
-        after = conn.execute(
-            """SELECT COUNT(*) c FROM certificates
-               WHERE season_id=? AND variety_id=? AND cert_kind='formal'""",
-            (body.season_id, body.variety_id),
-        ).fetchone()["c"]
+        after = before + 1
         write_audit(
             conn,
             user,
             "正式审定发证",
             cert_no,
-            {"before": before, "after": after, "dus_id": sealed["id"]},
+            {"before": before, "after": after, "dus_id": sealed["id"], "lock_key": lock_key},
         )
+        release_conn(conn, lock_key, user)
         conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     return {
         "id": cur.lastrowid,
         "cert_no": cert_no,

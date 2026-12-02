@@ -10,6 +10,8 @@ from auth import AuthHeader, require_dispatcher, require_user
 from db import connect, now_iso, write_audit, write_history
 from models import DUS_PILLARS, score_ok
 from i18n_labels import decorate_dus_item
+from locks_svc import cover_seal_lock_key, release_conn, try_acquire_conn
+from phenotype_svc import variety_coverage
 from season_rules import assert_ready_for_dus_seal
 
 router = APIRouter(tags=["dus"])
@@ -45,7 +47,17 @@ def list_dus(authorization: AuthHeader, season_id: int | None = None):
                    JOIN trial_seasons ts ON ts.id=d.season_id
                    ORDER BY d.id DESC LIMIT 200"""
             ).fetchall()
-    return {"items": [decorate_dus_item(dict(r)) for r in rows]}
+        items = []
+        for r in rows:
+            item = decorate_dus_item(dict(r))
+            cov = variety_coverage(conn, r["season_id"], r["variety_id"])
+            item["coverage_complete"] = cov["complete"]
+            item["coverage_mismatch"] = item["status"] == "sealed" and not cov["complete"]
+            item["trait_kinds"] = cov["trait_kinds"]
+            item["required_count"] = cov["required_count"]
+            item["missing_traits"] = cov["missing"]
+            items.append(item)
+    return {"items": items}
 
 
 @router.post("/api/dus/reviews")
@@ -103,8 +115,16 @@ def upsert_review(body: DusIn, authorization: AuthHeader):
 
 @router.post("/api/dus/{dus_id}/seal")
 def seal_dus(dus_id: int, authorization: AuthHeader):
+    """甲路径：覆盖齐套核验与正式封存戳同事务。
+
+    覆盖不足则事务失败、无新戳；「覆盖封存互斥」被持时只留争用痕，
+    正式封存位禁写。
+    """
     user = require_dispatcher(authorization)
-    with connect() as conn:
+    conn = connect()
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM dus_reviews WHERE id=?", (dus_id,)).fetchone()
         if not row:
             raise HTTPException(404, "DUS 审查不存在")
@@ -115,15 +135,14 @@ def seal_dus(dus_id: int, authorization: AuthHeader):
         for p in DUS_PILLARS:
             if not score_ok(p, float(row[p])):
                 raise HTTPException(409, f"DUS 柱 {p} 未达标")
+        lock_key = cover_seal_lock_key(row["season_id"], row["variety_id"])
+        if not try_acquire_conn(conn, lock_key, user):
+            write_audit(conn, user, "覆盖锁争用", lock_key, {"dus_id": dus_id, "path": "dus_seal"})
+            conn.commit()
+            raise HTTPException(409, "覆盖封存互斥被他人持有，禁止写入封存位")
+        coverage = variety_coverage(conn, row["season_id"], row["variety_id"])
         n = conn.execute(
             """SELECT COUNT(*) c FROM phenotype_records pr
-               JOIN field_plots fp ON fp.id=pr.plot_id
-               JOIN trial_entries te ON te.id=fp.entry_id
-               WHERE fp.season_id=? AND te.variety_id=?""",
-            (row["season_id"], row["variety_id"]),
-        ).fetchone()["c"]
-        kinds = conn.execute(
-            """SELECT COUNT(DISTINCT pr.trait_code) c FROM phenotype_records pr
                JOIN field_plots fp ON fp.id=pr.plot_id
                JOIN trial_entries te ON te.id=fp.entry_id
                WHERE fp.season_id=? AND te.variety_id=?""",
@@ -135,12 +154,18 @@ def seal_dus(dus_id: int, authorization: AuthHeader):
                WHERE fp.season_id=? AND te.variety_id=?""",
             (row["season_id"], row["variety_id"]),
         ).fetchone()["c"]
-        assert_ready_for_dus_seal(n, kinds, reps)
+        assert_ready_for_dus_seal(n, coverage["trait_kinds"], reps, coverage["missing"])
         conn.execute(
             """UPDATE dus_reviews SET status='sealed', sealed_at=?, sealed_by=? WHERE id=?""",
             (now_iso(), user, dus_id),
         )
         write_history(conn, "dus_reviews", dus_id, "status", row["status"], "sealed", user)
-        write_audit(conn, user, "封存DUS", f"dus:{dus_id}", {})
+        write_audit(conn, user, "封存DUS", f"dus:{dus_id}", {"covered": coverage["covered"]})
+        release_conn(conn, lock_key, user)
         conn.commit()
-    return {"id": dus_id, "status": "sealed"}
+        return {"id": dus_id, "status": "sealed"}
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()

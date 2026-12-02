@@ -9,6 +9,32 @@ from db import connect, now_iso, write_audit
 
 router = APIRouter(tags=["locks"])
 
+# 覆盖封存互斥占位键：封存 DUS 与正式发证/升正共用，败方只留争用痕。
+COVER_SEAL_LOCK = "覆盖封存互斥"
+
+
+def cover_seal_lock_key(season_id: int, variety_id: int) -> str:
+    return f"{COVER_SEAL_LOCK}:{season_id}:{variety_id}"
+
+
+def try_acquire_conn(conn, lock_key: str, holder: str, ttl_seconds: int = 300) -> bool:
+    """在既有连接（同事务）内尝试占位；被他人持有则返回 False。"""
+    row = conn.execute("SELECT holder FROM row_locks WHERE lock_key=?", (lock_key,)).fetchone()
+    if row and row["holder"] != holder:
+        return False
+    conn.execute(
+        """INSERT INTO row_locks(lock_key,holder,acquired_at,ttl_seconds)
+           VALUES (?,?,?,?)
+           ON CONFLICT(lock_key) DO UPDATE SET holder=excluded.holder,
+             acquired_at=excluded.acquired_at, ttl_seconds=excluded.ttl_seconds""",
+        (lock_key, holder, now_iso(), ttl_seconds),
+    )
+    return True
+
+
+def release_conn(conn, lock_key: str, holder: str) -> None:
+    conn.execute("DELETE FROM row_locks WHERE lock_key=? AND holder=?", (lock_key, holder))
+
 
 class LockIn(BaseModel):
     lock_key: str

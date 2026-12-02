@@ -6,13 +6,15 @@ from fastapi import APIRouter, HTTPException
 from auth import AuthHeader, require_user
 from db import connect
 from models import TRAIT_CODES
-from policies import check_phenotype_coverage, dus_pillar_labels
+from phenotype_svc import variety_coverage
+from policies import dus_pillar_labels
 
 router = APIRouter(tags=["report"])
 
 
 @router.get("/api/reports/season/{season_id}/coverage")
 def phenotype_coverage(season_id: int, authorization: AuthHeader):
+    """季覆盖报表：与性状记载服务/DUS 封存闸共用 variety_coverage 同一口径。"""
     require_user(authorization)
     with connect() as conn:
         season = conn.execute("SELECT * FROM trial_seasons WHERE id=?", (season_id,)).fetchone()
@@ -26,24 +28,16 @@ def phenotype_coverage(season_id: int, authorization: AuthHeader):
         ).fetchall()
         rows = []
         for e in entries:
-            codes = {
-                r["trait_code"]
-                for r in conn.execute(
-                    """SELECT DISTINCT pr.trait_code FROM phenotype_records pr
-                       JOIN field_plots fp ON fp.id=pr.plot_id
-                       JOIN trial_entries te ON te.id=fp.entry_id
-                       WHERE fp.season_id=? AND te.variety_id=?""",
-                    (season_id, e["variety_id"]),
-                ).fetchall()
-            }
-            missing = check_phenotype_coverage(codes)
+            cov = variety_coverage(conn, season_id, e["variety_id"])
             rows.append(
                 {
                     "variety_code": e["code"],
                     "variety_name": e["name"],
-                    "covered": sorted(codes),
-                    "missing": missing,
-                    "complete": len(missing) == 0,
+                    "covered": cov["covered"],
+                    "missing": cov["missing"],
+                    "complete": cov["complete"],
+                    "trait_kinds": cov["trait_kinds"],
+                    "required_count": cov["required_count"],
                 }
             )
     return {
@@ -134,9 +128,13 @@ def _gap_label(missing: list[str]) -> str:
 
 @router.get("/api/reports/season/{season_id}/trait_gaps")
 def trait_gaps(season_id: int, authorization: AuthHeader):
-    """按入试品种列出核心性状缺口，供田间本册与 DUS 页对照。"""
+    """按入试品种列出核心性状缺口，供田间本册与 DUS 页对照。
+
+    口径与封存闸一致：TRAIT_CODES 五种核心性状，经由 phenotype_svc.variety_coverage
+    按 季→小区→入试品种 联表汇总，不再使用英文占位码或 phenotype_records 上
+    不存在的 season_id/variety_id 列。
+    """
     require_user(authorization)
-    core = ("plant_height", "ear_length", "grain_color", "disease_score")
     with connect() as conn:
         season = conn.execute(
             "SELECT id, code, status FROM trial_seasons WHERE id=?", (season_id,)
@@ -151,29 +149,25 @@ def trait_gaps(season_id: int, authorization: AuthHeader):
         ).fetchall()
         gaps = []
         for v in varieties:
-            present = {
-                r["trait_code"]
-                for r in conn.execute(
-                    """SELECT DISTINCT trait_code FROM phenotype_records
-                       WHERE season_id=? AND variety_id=?""",
-                    (season_id, v["id"]),
-                ).fetchall()
-            }
-            missing = [c for c in core if c not in present]
+            cov = variety_coverage(conn, season_id, v["id"])
+            missing = cov["missing"]
             gaps.append(
                 {
                     "variety_id": v["id"],
                     "variety_code": v["code"],
                     "variety_name": v["name"],
+                    "covered": cov["covered"],
                     "missing_traits": missing,
+                    "trait_kinds": cov["trait_kinds"],
+                    "required_count": cov["required_count"],
                     "gap_label": _gap_label(missing),
-                    "complete": not missing,
+                    "complete": cov["complete"],
                 }
             )
     incomplete = [g for g in gaps if not g["complete"]]
     return {
         "season": dict(season),
-        "core_traits": list(core),
+        "core_traits": list(TRAIT_CODES),
         "items": gaps,
         "incomplete_count": len(incomplete),
     }
